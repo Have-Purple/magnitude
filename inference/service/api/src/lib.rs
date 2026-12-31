@@ -6,13 +6,14 @@
     )
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -448,11 +449,15 @@ fn carries_capability(capability: &str, headers: &axum::http::HeaderMap) -> bool
 
 /// Consecutive bad-key attempts answered immediately before throttling begins, mirroring the
 /// ACN gateway's sign-in throttle (`packages/acn/src/remote-access.ts`): the first wait is 1 s,
-/// doubling per further failure to a 60 s cap. There is one capability key, so the counter is
-/// global rather than per-caller: every guess, from any address, is a guess at the same key.
+/// doubling per further failure to a 60 s cap. State is keyed by the caller's address, so one
+/// caller's guesses cannot stall another's.
 const AUTH_FREE_FAILURES: u32 = 5;
 const AUTH_FIRST_WAIT: Duration = Duration::from_secs(1);
 const AUTH_LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// Upper bound on tracked caller addresses; a scanner rotating addresses cannot grow the map
+/// without limit. Expired entries are pruned at the cap and one entry is evicted if none expired.
+const AUTH_TRACKED_CALLERS_MAX: usize = 4096;
 
 fn auth_failure_wait(failures: u32, previous: Duration) -> Duration {
     if failures < AUTH_FREE_FAILURES {
@@ -464,44 +469,70 @@ fn auth_failure_wait(failures: u32, previous: Duration) -> Duration {
     }
 }
 
-#[derive(Default)]
-struct AuthThrottle {
-    state: std::sync::Mutex<AuthThrottleState>,
+/// Whole seconds to advertise in `Retry-After`, rounded up so the value never undershoots the
+/// remaining wait, and at least one second.
+fn retry_after_seconds(retry_after: Duration) -> u64 {
+    u64::try_from(retry_after.as_millis().div_ceil(1000).max(1)).unwrap_or(u64::MAX)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AuthDecision {
+    Allowed,
+    Unauthorized,
+    Throttled(Duration),
 }
 
 #[derive(Default)]
-struct AuthThrottleState {
+struct AuthThrottle {
+    callers: std::sync::Mutex<HashMap<Option<IpAddr>, ThrottleEntry>>,
+}
+
+#[derive(Default)]
+struct ThrottleEntry {
     failures: u32,
     wait: Duration,
     allowed_at: Option<Instant>,
 }
 
 impl AuthThrottle {
-    fn lock(&self) -> std::sync::MutexGuard<'_, AuthThrottleState> {
-        self.state
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Option<IpAddr>, ThrottleEntry>> {
+        self.callers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn retry_after(&self) -> Option<Duration> {
-        let state = self.lock();
-        state
-            .allowed_at
-            .filter(|allowed_at| *allowed_at > Instant::now())
-            .map(|allowed_at| allowed_at - Instant::now())
-    }
-
-    fn record_failure(&self) {
-        let mut state = self.lock();
-        state.failures += 1;
-        state.wait = auth_failure_wait(state.failures, state.wait);
-        if !state.wait.is_zero() {
-            state.allowed_at = Some(Instant::now() + state.wait);
+    /// One transition for a caller's attempt: an open wait window refuses it, a correct key
+    /// clears the caller's history, and a wrong key records a failure and opens the next window.
+    /// The lock is held only here, never across an await.
+    fn decide(&self, caller: Option<IpAddr>, correct: bool, now: Instant) -> AuthDecision {
+        let mut callers = self.lock();
+        let throttled_at = callers
+            .get(&caller)
+            .and_then(|entry| entry.allowed_at)
+            .filter(|allowed_at| *allowed_at > now);
+        if let Some(allowed_at) = throttled_at {
+            return AuthDecision::Throttled(allowed_at.duration_since(now));
         }
-    }
-
-    fn reset(&self) {
-        *self.lock() = AuthThrottleState::default();
+        if correct {
+            callers.remove(&caller);
+            return AuthDecision::Allowed;
+        }
+        if !callers.contains_key(&caller) && callers.len() >= AUTH_TRACKED_CALLERS_MAX {
+            callers.retain(|_, entry| entry.allowed_at.is_some_and(|at| at > now));
+            if callers.len() >= AUTH_TRACKED_CALLERS_MAX {
+                let victim = callers.keys().next().copied();
+                if let Some(victim) = victim {
+                    callers.remove(&victim);
+                }
+            }
+        }
+        let entry = callers.entry(caller).or_default();
+        entry.failures += 1;
+        entry.wait = auth_failure_wait(entry.failures, entry.wait);
+        if !entry.wait.is_zero() {
+            entry.allowed_at = Some(now + entry.wait);
+        }
+        AuthDecision::Unauthorized
     }
 }
 
@@ -512,26 +543,32 @@ struct AuthorizeState {
 }
 
 async fn authorize(State(state): State<AuthorizeState>, request: Request, next: Next) -> Response {
-    if let Some(retry_after) = state.throttle.retry_after() {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(
-                axum::http::header::RETRY_AFTER,
-                retry_after.as_secs().max(1).to_string(),
-            )],
-        )
-            .into_response();
-    }
-    if carries_capability(&state.capability, request.headers()) {
-        state.throttle.reset();
-        next.run(request).await
-    } else {
-        state.throttle.record_failure();
-        (
+    // The served app installs `ConnectInfo`, so production callers always have their own
+    // address. A request without it (tests) shares one fallback entry.
+    let caller = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0.ip());
+    let decision = state.throttle.decide(
+        caller,
+        carries_capability(&state.capability, request.headers()),
+        Instant::now(),
+    );
+    match decision {
+        AuthDecision::Allowed => next.run(request).await,
+        AuthDecision::Unauthorized => (
             StatusCode::UNAUTHORIZED,
             [(axum::http::header::WWW_AUTHENTICATE, "Bearer realm=\"magnitude\"")],
         )
-            .into_response()
+            .into_response(),
+        AuthDecision::Throttled(retry_after) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(
+                axum::http::header::RETRY_AFTER,
+                retry_after_seconds(retry_after).to_string(),
+            )],
+        )
+            .into_response(),
     }
 }
 
@@ -3195,11 +3232,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retry_after_rounds_up_to_whole_seconds() {
+        assert_eq!(retry_after_seconds(Duration::ZERO), 1);
+        assert_eq!(retry_after_seconds(Duration::from_millis(1)), 1);
+        assert_eq!(retry_after_seconds(Duration::from_millis(1000)), 1);
+        assert_eq!(retry_after_seconds(Duration::from_millis(1001)), 2);
+        assert_eq!(retry_after_seconds(Duration::from_millis(1900)), 2);
+        assert_eq!(retry_after_seconds(Duration::from_secs(60)), 60);
+    }
+
+    #[test]
+    fn auth_decision_is_per_caller_and_resets_after_the_wait_expires() {
+        let throttle = AuthThrottle::default();
+        let now = Instant::now();
+        let attacker: Option<IpAddr> = Some("10.0.0.1".parse().unwrap());
+        let owner: Option<IpAddr> = Some("10.0.0.2".parse().unwrap());
+        for _ in 0..AUTH_FREE_FAILURES {
+            assert_eq!(
+                throttle.decide(attacker, false, now),
+                AuthDecision::Unauthorized
+            );
+        }
+        assert_eq!(
+            throttle.decide(attacker, true, now),
+            AuthDecision::Throttled(AUTH_FIRST_WAIT)
+        );
+        // The other caller is untouched by the attacker's window.
+        assert_eq!(throttle.decide(owner, true, now), AuthDecision::Allowed);
+        // Once the wait passes, the correct key is accepted and clears the history.
+        let after_wait = now + AUTH_FIRST_WAIT;
+        assert_eq!(
+            throttle.decide(attacker, true, after_wait),
+            AuthDecision::Allowed
+        );
+        for _ in 0..AUTH_FREE_FAILURES - 1 {
+            assert_eq!(
+                throttle.decide(attacker, false, after_wait),
+                AuthDecision::Unauthorized
+            );
+        }
+        assert_eq!(
+            throttle.decide(attacker, true, after_wait),
+            AuthDecision::Allowed
+        );
+    }
+
     #[tokio::test]
-    async fn repeated_bad_keys_are_throttled_until_the_correct_key_resets() {
+    async fn repeated_bad_keys_are_throttled_per_caller_until_the_correct_key_resets() {
         let service = test_app(AppState::new().with_authorization("secret-token"));
-        let get = |key: Option<&str>| {
-            let mut request = Request::get("/openapi.json");
+        let attacker: SocketAddr = "10.0.0.1:40000".parse().unwrap();
+        let owner: SocketAddr = "10.0.0.2:40000".parse().unwrap();
+        let get = |peer: SocketAddr, key: Option<&str>| {
+            let mut request = Request::get("/openapi.json").extension(ConnectInfo(peer));
             if let Some(key) = key {
                 request = request.header("authorization", format!("Bearer {key}"));
             }
@@ -3209,17 +3294,29 @@ mod tests {
         };
         // Four bad keys pass the challenge unstalled; a good key still works.
         for _ in 0..AUTH_FREE_FAILURES - 1 {
-            assert_eq!(get(Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                get(attacker, Some("wrong")).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
         }
-        assert_eq!(get(Some("secret-token")).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            get(attacker, Some("secret-token")).await.unwrap().status(),
+            StatusCode::OK
+        );
         // The success reset the counter: four more bad keys are still unstalled.
         for _ in 0..AUTH_FREE_FAILURES - 1 {
-            assert_eq!(get(Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                get(attacker, Some("wrong")).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
         }
         // The fifth consecutive failure opens the first wait window; further
         // attempts, even with the correct key, are refused until it passes.
-        assert_eq!(get(Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        let throttled = get(Some("secret-token")).await.unwrap();
+        assert_eq!(
+            get(attacker, Some("wrong")).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let throttled = get(attacker, Some("secret-token")).await.unwrap();
         assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
         let retry_after = throttled
             .headers()
@@ -3227,6 +3324,22 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
         assert!(retry_after.is_some_and(|seconds| seconds >= 1), "{retry_after:?}");
+        // The attacker's open window does not stall another caller.
+        assert_eq!(
+            get(owner, Some("secret-token")).await.unwrap().status(),
+            StatusCode::OK
+        );
+        // Nor does the owner inherit the attacker's failure count.
+        for _ in 0..AUTH_FREE_FAILURES - 1 {
+            assert_eq!(
+                get(owner, Some("wrong")).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            get(owner, Some("secret-token")).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 
     /// The body limit is the router's, not a handler's: a payload one byte past
