@@ -53,10 +53,20 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
     auto require_tools        = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     auto extract_reasoning    = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar      = has_response_format || has_tool_calls;
+    const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+    const bool v15_low_with_hidden_reasoning = is_v15 && reasoning_disabled && !inputs.has_continuation();
 
     std::optional<json> additional_context;
     if (is_v15 && has_response_format && !require_tools) {
         additional_context = json{ { "json_schema", inputs.json_schema } };
+    }
+    // NemoChonk's template accepts low/high/max, not the API's "none".
+    // Low is best effort: a generated thinking block must still be parsed.
+    if (v15_low_with_hidden_reasoning && !inputs.extra_context.contains("reasoning_effort")) {
+        if (!additional_context) {
+            additional_context = json::object();
+        }
+        (*additional_context)["reasoning_effort"] = "low";
     }
 
     data.supports_thinking  = true;
@@ -92,10 +102,8 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         data.prompt += data.generation_prompt;
     }
 
-    const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
-    // Mistral v15 (Tekken v15 / NemoChonk) declares explicit `reasoning_effort` levels in
-    // `[MODEL_SETTINGS]` (`low`, `high`, `max`) and does not support disabling reasoning;
-    // only older Ministral 3 templates (`!is_v15`) synthesize a closed `[THINK][/THINK]` prefix.
+    // Older Ministral models retain the empty thinking prefix. On v15 it can
+    // make the model omit the opening tag while still generating a thought.
     const bool reasoning_closed_in_prefix = !is_v15 && reasoning_disabled && !inputs.has_continuation();
     if (reasoning_closed_in_prefix) {
         data.generation_prompt += "[THINK][/THINK]";
@@ -109,13 +117,16 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         auto generation_prompt = reasoning_closed_in_prefix
             ? p.literal(data.generation_prompt)
             : p.eps();
-        if (reasoning_closed_in_prefix && extract_reasoning) {
+        if ((reasoning_closed_in_prefix || v15_low_with_hidden_reasoning) && extract_reasoning) {
             generation_prompt = generation_prompt + p.stray_reasoning_close("[/THINK]");
         }
         auto reasoning_text    = p.eps();
         auto reasoning         = p.eps();
         if (parse_reasoning) {
-            reasoning_text = p.reasoning(p.until("[/THINK]"));
+            reasoning_text = p.until("[/THINK]");
+            if (!v15_low_with_hidden_reasoning) {
+                reasoning_text = p.reasoning(reasoning_text);
+            }
             reasoning      = p.optional(p.rule("reasoning-block", ("[THINK]" + reasoning_text + "[/THINK]") + p.space()));
         }
 
@@ -176,6 +187,11 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         include_grammar = false;
         if (reasoning_closed_in_prefix) {
             return generation_prompt + p.content(p.rest()) + p.end();
+        }
+        if (v15_low_with_hidden_reasoning && parse_reasoning) {
+            // A reply that ends inside an opened thought has no answer text.
+            return generation_prompt + (("[THINK]" + reasoning_text + p.end()) |
+                                        (reasoning + p.content(p.rest()) + p.end()));
         }
         return generation_prompt + (reasoning << p.content(p.rest()));
     });

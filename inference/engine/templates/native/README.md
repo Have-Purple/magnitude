@@ -371,6 +371,13 @@ Patch 0063 collapses `KIND_ANY_OF` directly to `KIND_ANY` in `common_chat_schema
 avoiding redundant overlapping `value | null` GBNF alternations for unconstrained optional schemas
 such as `{"anyOf": [{}, {"type": "null"}]}` (#996).
 
+Patch 0064 handles disabled reasoning on Mistral v15 (NemoChonk) as best-effort low effort and
+does not prefill an empty thinking block. When `enable_thinking` is false, `common/parsers/ministral3.cpp`
+passes `reasoning_effort: low` unless the request already names an effort, and the parser consumes a
+leading, explicitly tagged `[THINK]...[/THINK]` block without publishing it as reasoning or assistant
+content, nor reusing that disabled parser for an enabled request. Earlier Ministral templates
+(`!is_v15`) keep their existing empty thinking prefix.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

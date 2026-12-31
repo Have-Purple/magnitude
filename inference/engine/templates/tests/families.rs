@@ -1721,6 +1721,58 @@ fn tools_and_json_schema_handle_thinking_modes_and_interrupted_thoughts() {
 }
 
 #[test]
+fn mistral_v15_disabled_thinking_uses_low_model_effort() {
+    let source = include_str!("assets/mistralai-NemoChonk.jinja");
+    let template = Template::new(source, &special("<s>", "</s>")).unwrap();
+    let mut req = Request::new(vec![json!({"role": "user", "content": "Say hello."})], 0);
+    req.template_arguments
+        .insert("enable_thinking".into(), json!(false));
+
+    let prepared = template.prepare(&req).unwrap();
+    let prompt = &prepared.description().prompt;
+    let (_, settings) = prompt.split_once("[MODEL_SETTINGS]").unwrap();
+    let (settings, _) = settings.split_once("[/MODEL_SETTINGS]").unwrap();
+    let settings: Value = serde_json::from_str(settings).unwrap();
+    assert_eq!(settings["reasoning_effort"], "low", "{prompt}");
+}
+
+#[test]
+fn mistral_v15_disabled_thinking_keeps_generated_thought_out_of_content() {
+    let source = include_str!("assets/mistralai-NemoChonk.jinja");
+    let template = Template::new(source, &special("<s>", "</s>")).unwrap();
+    let mut req = Request::new(vec![json!({"role": "user", "content": "Say hello."})], 0);
+    req.template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let prepared = template.prepare(&req).unwrap();
+    assert_eq!(
+        parse(&prepared, "[THINK]SYNTHETIC SENTINEL[/THINK]Hello!").unwrap(),
+        Transcript {
+            content: "Hello!".into(),
+            ..Default::default()
+        }
+    );
+    assert!(prepared.description().prompt.ends_with("[/INST]"));
+    assert_eq!(
+        parse(&prepared, "[THINK]Unclosed").unwrap(),
+        Transcript::default()
+    );
+
+    // Changing the setting must not reuse the disabled output parser.
+    req.template_arguments.remove("enable_thinking");
+    req.template_arguments
+        .insert("reasoning_effort".into(), json!("low"));
+    let enabled = template.prepare(&req).unwrap();
+    assert_eq!(
+        parse(&enabled, "[THINK]SYNTHETIC SENTINEL[/THINK]Hello!").unwrap(),
+        Transcript {
+            content: "Hello!".into(),
+            reasoning: "SYNTHETIC SENTINEL".into(),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
     const MISTRAL_V15: &str = include_str!("assets/mistralai-NemoChonk.jinja");
     let template = Template::new(MISTRAL_V15, &special("<s>", "</s>")).unwrap();
@@ -1890,9 +1942,9 @@ fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
         "sentinel must bind strictly to the image slot, not earlier literal [IMG]: {collision_prompt}"
     );
 
-    // 6. Mistral v15 (`is_v15`) does NOT synthesize a `[THINK][/THINK]` prefill or alter
-    //    the parser when `enable_thinking: false` is passed, whereas older Ministral 3
-    //    (`!is_v15`) retains its existing closed-prefix `[THINK][/THINK]` behavior.
+    // 6. Mistral v15 (`is_v15`) passes `enable_thinking: false` through as low effort
+    //    instead of synthesizing a `[THINK][/THINK]` prefill, while older Ministral 3
+    //    (`!is_v15`) retains its existing closed-prefix behavior.
     let say_hello_req = Request::new(
         vec![json!({"role": "user", "content": "Say hello."})],
         1_700_000_000,
@@ -1901,29 +1953,17 @@ fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
     no_think_req
         .template_arguments
         .insert("enable_thinking".into(), json!(false));
-    let mut think_req = say_hello_req.clone();
-    think_req
-        .template_arguments
-        .insert("enable_thinking".into(), json!(true));
-    let v15_default_probe = template.prepare_probe(&say_hello_req).unwrap();
-    let v15_think_probe = template.prepare_probe(&think_req).unwrap();
-    let v15_no_think_probe = template.prepare_probe(&no_think_req).unwrap();
-    assert_eq!(v15_no_think_probe.prompt, v15_default_probe.prompt);
-    assert_eq!(v15_no_think_probe.prompt, v15_think_probe.prompt);
-    assert_eq!(
-        v15_no_think_probe.generation_prefix,
-        v15_default_probe.generation_prefix
-    );
-    assert_eq!(v15_no_think_probe.parser_hash, v15_default_probe.parser_hash);
+    let no_think_chat = template.prepare(&no_think_req).unwrap();
+    let no_think_desc = no_think_chat.description();
     assert!(
-        !v15_no_think_probe.prompt.ends_with("[THINK][/THINK]"),
-        "v15 must not synthesize [THINK][/THINK] prefix: {}",
-        v15_no_think_probe.prompt
+        no_think_desc.prompt.ends_with("[/INST]"),
+        "unexpected assistant prefix when enable_thinking=false: {}",
+        no_think_desc.prompt
     );
-    let v15_no_think_chat = template.prepare(&no_think_req).unwrap();
-    let parsed_v15 = parse(&v15_no_think_chat, "[THINK]Plan.[/THINK]Hello.").unwrap();
-    assert_eq!(parsed_v15.reasoning, "Plan.");
-    assert_eq!(parsed_v15.content, "Hello.");
+    assert!(no_think_desc.generation_prefix.is_empty());
+    let parsed = parse(&no_think_chat, "Hello!").unwrap();
+    assert_eq!(parsed.reasoning, "");
+    assert_eq!(parsed.content, "Hello!");
 
     const MINISTRAL3: &str = include_str!("assets/synthetic-ministral3.jinja");
     let ministral3 = Template::new(MINISTRAL3, &special("<s>", "</s>")).unwrap();
@@ -1959,6 +1999,7 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
     const DEEPSEEK41: &str =
         include_str!("../../../conversion/src/magnitude_conversion/deepseek41.jinja");
     const MINIMAX_M3: &str = include_str!("assets/synthetic-minimax-m3.jinja");
+    const MISTRAL_V15: &str = include_str!("assets/mistralai-NemoChonk.jinja");
     const MINISTRAL3: &str = include_str!("assets/synthetic-ministral3.jinja");
 
     const CUSTOM_END_THOUGHT_AUTOPARSER: &str = r#"{%- for m in messages -%}
@@ -2081,6 +2122,15 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
             close_tag: "<ctrl2>",
             suffix: "<ctrl100>",
             enabled_output: "Plan.<ctrl2>Hello.<ctrl100>",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "ministral3 (NemoChonk)",
+            source: MISTRAL_V15,
+            special: ("<s>", "</s>"),
+            close_tag: "[/THINK]",
+            suffix: "",
+            enabled_output: "[THINK]Plan.[/THINK]Hello.",
             check_mid_content: true,
         },
         ParserCase {
@@ -2353,6 +2403,50 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
     assert_eq!(
         parse(
             &mistral_tool,
+            "[/THINK]\n[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"note\":\"ok\"}"
+        )
+        .unwrap(),
+        Transcript {
+            calls: vec![(
+                "get_weather".into(),
+                "{\"city\":\"Paris\",\"note\":\"ok\"}".into(),
+            )],
+            ..Default::default()
+        }
+    );
+
+    // Ministral 3 (NemoChonk): stray `[/THINK]` and hidden generated thoughts before
+    // JSON schema and tool calls.
+    let mistral_v15 = Template::new(MISTRAL_V15, &special("<s>", "</s>")).unwrap();
+    let mut mistral_v15_schema_req = chat_req(false);
+    mistral_v15_schema_req.json_schema = Some(schema.clone());
+    let mistral_v15_schema = mistral_v15.prepare(&mistral_v15_schema_req).unwrap();
+    assert_eq!(
+        parse(&mistral_v15_schema, "[/THINK]\n{\"answer\": 42}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 42}".into(),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        parse(
+            &mistral_v15_schema,
+            "[THINK]SYNTHETIC SENTINEL[/THINK]{\"answer\": 42}"
+        )
+        .unwrap(),
+        Transcript {
+            content: "{\"answer\": 42}".into(),
+            ..Default::default()
+        }
+    );
+    let mut mistral_v15_tool_req = request(false);
+    mistral_v15_tool_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let mistral_v15_tool = mistral_v15.prepare(&mistral_v15_tool_req).unwrap();
+    assert_eq!(
+        parse(
+            &mistral_v15_tool,
             "[/THINK]\n[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"note\":\"ok\"}"
         )
         .unwrap(),

@@ -546,6 +546,34 @@ fn pruned_and_unpruned_reasoning_inspection_are_identical() {
     }
 }
 
+#[test]
+fn nemochonk_disabled_thinking_uses_low_effort_without_an_assistant_prefix() {
+    let source = include_str!("../../templates/tests/assets/mistralai-NemoChonk.jinja");
+    let special = [
+        ("bos_token".into(), "<s>".into()),
+        ("eos_token".into(), "</s>".into()),
+    ]
+    .into();
+    let template = Template::new(source, &special).unwrap();
+    let profile = inspect_reasoning(&template, source, &Default::default()).unwrap();
+    assert_eq!(profile.default_effort.as_deref(), Some("high"));
+    let off = profile.resolve(&effort("none")).unwrap();
+    assert_eq!(off.controls.get("enable_thinking"), Some(&json!(false)));
+
+    let mut req = magnitude_templates::Request::new(
+        vec![json!({"role": "user", "content": "Say hello."})],
+        0,
+    );
+    req.template_arguments.extend(off.controls);
+    let prepared = template.prepare(&req).unwrap();
+    let prompt = &prepared.description().prompt;
+    let (_, settings) = prompt.split_once("[MODEL_SETTINGS]").unwrap();
+    let (settings, _) = settings.split_once("[/MODEL_SETTINGS]").unwrap();
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+    assert_eq!(settings["reasoning_effort"], "low");
+    assert!(prompt.ends_with("[/INST]"), "{prompt}");
+}
+
 /// LFM3 1.7B exposes `none` (via `enable_thinking: false`, rendering
 /// `<think></think>`) alongside its default `high` reasoning mode.
 #[test]
@@ -601,11 +629,11 @@ fn qwen4_exposes_none_low_high_xhigh_reasoning_efforts() {
 }
 
 /// Mistral v15 (NemoChonk) declares a closed `reasoning_effort` domain
-/// (`low`, `high`, `max`) in `[MODEL_SETTINGS]` with default `high` and does
-/// not support disabling reasoning (returning `CannotDisable`), while older
-/// Ministral 3 (`!is_v15`) keeps its `none` / `high` toggle.
+/// (`low`, `high`, `max`) in `[MODEL_SETTINGS]` with default `high`, and
+/// exposes disabling as best-effort `low` via `enable_thinking: false`,
+/// while older Ministral 3 (`!is_v15`) keeps its `none` / `high` toggle.
 #[test]
-fn nemochonk_exposes_closed_efforts_and_cannot_disable() {
+fn nemochonk_exposes_closed_efforts_with_best_effort_disable() {
     let source = include_str!("../../templates/tests/assets/mistralai-NemoChonk.jinja");
     let template = Template::new(source, &Default::default()).unwrap();
     let pruned = inspect_reasoning(&template, source, &Default::default()).unwrap();
@@ -618,19 +646,17 @@ fn nemochonk_exposes_closed_efforts_and_cannot_disable() {
             .iter()
             .map(|mapping| mapping.effort.as_str())
             .collect::<Vec<_>>(),
-        ["low", "high", "max"]
+        ["none", "low", "high", "max"]
     );
     assert_eq!(pruned.default_effort.as_deref(), Some("high"));
     assert_eq!(pruned.effort_domain, EffortDomain::Closed);
     assert_eq!(pruned.supports_reasoning_output, Some(true));
 
-    let expected_supported = vec!["low".to_string(), "high".to_string(), "max".to_string()];
     for intent in [ReasoningIntent::Disabled, effort("none"), effort("off")] {
+        let off = pruned.resolve(&intent).unwrap();
         assert_eq!(
-            pruned.resolve(&intent),
-            Err(ReasoningError::CannotDisable {
-                supported: expected_supported.clone(),
-            }),
+            off.controls.get("enable_thinking"),
+            Some(&json!(false)),
             "{intent:?}"
         );
     }
@@ -643,14 +669,20 @@ fn nemochonk_exposes_closed_efforts_and_cannot_disable() {
     assert_eq!(low.effort.as_deref(), Some("low"));
     assert_eq!(
         low.controls,
-        BTreeMap::from([("reasoning_effort".into(), json!("low"))])
+        BTreeMap::from([
+            ("enable_thinking".into(), json!(true)),
+            ("reasoning_effort".into(), json!("low")),
+        ])
     );
 
     let max = pruned.resolve(&effort("max")).unwrap();
     assert_eq!(max.effort.as_deref(), Some("max"));
     assert_eq!(
         max.controls,
-        BTreeMap::from([("reasoning_effort".into(), json!("max"))])
+        BTreeMap::from([
+            ("enable_thinking".into(), json!(true)),
+            ("reasoning_effort".into(), json!("max")),
+        ])
     );
 
     // Unsupported intermediate effort rounds up to `high`.
