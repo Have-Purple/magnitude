@@ -55,6 +55,12 @@ use utoipa::{OpenApi, PartialSchema, ToSchema};
 
 const CONNECTOR_MAX_OUTPUT_TOKENS: u32 = 32_768;
 
+/// Concurrent non-streaming management requests admitted before shedding with
+/// the same retryable `503 overloaded` refusal the inference routes use: each
+/// admitted request may buffer up to `MAX_HTTP_BODY_BYTES`, so the bound caps
+/// worst-case buffered bodies at 16 × 32 MiB before any handler runs.
+const MAX_MANAGEMENT_CONCURRENT_REQUESTS: usize = 16;
+
 /// The output a listed model offers harnesses: a quarter of its served context, at most
 /// [`CONNECTOR_MAX_OUTPUT_TOKENS`]. Harnesses keep this much of the window free for the reply, so
 /// a model served at 32K leaves 24K for the conversation rather than none.
@@ -354,10 +360,6 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
             post(prune_local_drafters),
         )
         .route("/api/v1/candidates/inspect", post(inspect_model_candidate))
-        .route(
-            "/api/v1/candidates/inspect/stream",
-            post(stream_model_candidate_inspection),
-        )
         .route("/api/v1/candidates/drafters", post(drafter_candidates))
         .route("/api/v1/candidates/contexts", post(context_candidates))
         .route("/api/v1/model-assessments", get(model_assessments))
@@ -386,7 +388,6 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
             get(model_instances).post(ensure_model_instance),
         )
         .route("/api/v1/instances/{instance_id}", get(model_instance))
-        .route("/api/v1/events", get(watch_inference_events))
         .route(
             "/api/v1/instances/{instance_id}/stop",
             post(stop_model_instance),
@@ -410,13 +411,45 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         .route("/v1/models", get(standard_models))
         .route("/openapi.json", get(serve_openapi))
         .with_state(state.clone());
-    if let Some(shutdown) = state.shutdown.clone() {
+
+    // Streaming management routes return long-lived SSE bodies. The admission
+    // gate holds its permit until the response body is dropped, so mounting
+    // these under the management semaphore would let open streams consume every
+    // slot and shed all other management requests. They keep their own
+    // shutdown-aware streams.
+    let streaming = Router::new()
+        .route("/api/v1/events", get(watch_inference_events))
+        .route(
+            "/api/v1/candidates/inspect/stream",
+            post(stream_model_candidate_inspection),
+        )
+        .with_state(state.clone());
+
+    management = management.route_layer(middleware::from_fn_with_state(
+        Arc::new(tokio::sync::Semaphore::new(
+            MAX_MANAGEMENT_CONCURRENT_REQUESTS,
+        )),
+        magnitude_serving::admission_gate,
+    ));
+
+    let shutdown = state.shutdown.clone();
+    if let Some(shutdown) = shutdown.clone() {
         management = management.route_layer(middleware::from_fn_with_state(
             shutdown,
             abort_on_shutdown,
         ));
     }
-    let mut protected = management.merge(magnitude_serving::router(serving));
+    let mut streaming = streaming;
+    if let Some(shutdown) = shutdown {
+        streaming = streaming.route_layer(middleware::from_fn_with_state(
+            shutdown,
+            abort_on_shutdown,
+        ));
+    }
+
+    let mut protected = management
+        .merge(streaming)
+        .merge(magnitude_serving::router(serving));
     if let Some(capability) = state.authorization.clone() {
         protected = protected.route_layer(middleware::from_fn_with_state(capability, authorize));
     }
@@ -2512,6 +2545,63 @@ mod tests {
         let params = value["supported_parameters"].as_array().expect("parameters");
         assert!(params.contains(&json!("reasoning")));
         assert!(params.contains(&json!("reasoning_effort")));
+    }
+
+    #[tokio::test]
+    async fn management_routes_shed_beyond_the_concurrency_bound_without_blocking_streams() {
+        let service = test_app(AppState::new());
+        // Each admitted response body holds its admission permit until dropped,
+        // so holding the bodies keeps every non-streaming slot occupied.
+        let mut held = Vec::new();
+        for _ in 0..MAX_MANAGEMENT_CONCURRENT_REQUESTS {
+            let admitted = service
+                .clone()
+                .oneshot(
+                    Request::get("/openapi.json")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(admitted.status(), StatusCode::OK);
+            held.push(admitted.into_body());
+        }
+        let shed = service
+            .clone()
+            .oneshot(
+                Request::get("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&shed.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], "overloaded");
+
+        // Long-lived SSE routes bypass the management semaphore; otherwise open
+        // streams would consume every slot and shed all other management calls.
+        let events = service
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/events?topics=unknown")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.status(), StatusCode::BAD_REQUEST);
+        let inspect = service
+            .oneshot(json_request(
+                "POST",
+                "/api/v1/candidates/inspect/stream",
+                json!({ "_tag": "Local", "path": "/missing.gguf" }),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(inspect.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(held);
     }
 
     #[tokio::test]
