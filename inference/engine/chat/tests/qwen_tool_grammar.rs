@@ -1012,6 +1012,50 @@ fn qwen_reads_each_tools_references_in_its_own_schema() {
     );
 }
 
+#[test]
+fn qwen_shares_equivalent_recursive_definitions_across_tools() {
+    let tokenizer = byte_tokenizer("<|im_end|>");
+    let bundle = qwen4();
+    let task = json!({
+        "type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],
+        "$defs":{"Item":{
+            "type":"object",
+            "properties":{
+                "title":{"type":"string"},
+                "subtasks":{"type":"array","items":{"$ref":"#/$defs/Item"}}
+            },
+            "required":["title"]
+        }}
+    });
+    let grammar_len = |count: usize| {
+        let mut request = ChatRequest::new(
+            vec![json!({"role": "user", "content": "Say hello."})],
+            946684800,
+        );
+        request.tools = (0..count)
+            .map(|i| tool(&format!("create_task_{i}"), task.clone()))
+            .collect();
+        request.tool_choice = ToolChoice::Auto;
+        let prepared =
+            PreparedChat::prepare(&bundle, &tokenizer, &request, &TemplateSelection::default())
+                .unwrap();
+        prepared
+            .input()
+            .constraint
+            .as_ref()
+            .unwrap()
+            .grammar
+            .lark()
+            .len()
+    };
+    let solo = grammar_len(1);
+    let thirty = grammar_len(30);
+    assert!(
+        thirty <= solo * 2 + 2048,
+        "30 equivalent recursive tool schemas produced {thirty} bytes of grammar; one produces {solo}"
+    );
+}
+
 fn parse_output(
     prepared: &PreparedChat,
     tokenizer: &ByteBpeTokenizer,

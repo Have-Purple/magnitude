@@ -807,6 +807,8 @@ private:
     std::map<std::string, std::string> _rules;
     // The rule of each referenced definition; empty while it is being written.
     std::unordered_map<const common_chat_schema *, std::string> _ref_rules;
+    // The rule of each definition shape, so equivalent definitions share rules.
+    std::unordered_map<std::string, std::string> _ref_shapes;
     std::vector<std::string> _errors;
 
     template <typename T>
@@ -1197,6 +1199,156 @@ private:
         return out;
     }
 
+    static void _shape_text(std::string & out, const std::string & value) {
+        out += std::to_string(value.size());
+        out += ':';
+        out += value;
+        out += ';';
+    }
+
+    static void _shape_bound(std::string & out, const std::optional<common_chat_numeric_bound> & bound) {
+        if (!bound) {
+            out += "b-;";
+            return;
+        }
+        out += "b";
+        out += bound->exclusive ? '!' : '=';
+        out += bound->value.to_string();
+        out += ';';
+    }
+
+    // A cycle-safe structural signature. Visits are numbered in traversal order, so
+    // two separately parsed copies of one definition produce the same signature and
+    // share the rules of that definition.
+    void _schema_shape(const common_chat_schema & schema,
+                       std::unordered_map<const common_chat_schema *, size_t> & seen,
+                       size_t & next,
+                       std::string & out) const {
+        const auto [it, inserted] = seen.try_emplace(&schema, next);
+        if (!inserted) {
+            out += '#';
+            out += std::to_string(it->second);
+            out += ';';
+            return;
+        }
+        out += '(';
+        out += std::to_string(next++);
+        out += ':';
+        out += std::to_string(static_cast<int>(schema.kind()));
+        out += ';';
+        switch (schema.kind()) {
+            case common_chat_schema::KIND_REF: {
+                const auto & ref = as<common_chat_schema_ref>(schema);
+                if (ref.target) {
+                    _schema_shape(*ref.target, seen, next, out);
+                } else {
+                    out += '-';
+                }
+                break;
+            }
+            case common_chat_schema::KIND_ANY_OF: {
+                const auto & any_of = as<common_chat_schema_any_of>(schema);
+                out += std::to_string(any_of.children.size());
+                out += ';';
+                for (const auto & child : any_of.children) {
+                    _schema_shape(*child, seen, next, out);
+                }
+                break;
+            }
+            case common_chat_schema::KIND_NEVER: {
+                _shape_text(out, as<common_chat_schema_never>(schema).cause);
+                break;
+            }
+            case common_chat_schema::KIND_CONST: {
+                _shape_text(out, as<common_chat_schema_const>(schema).value.dump());
+                break;
+            }
+            case common_chat_schema::KIND_ENUM: {
+                const auto & values = as<common_chat_schema_enum>(schema).values;
+                out += std::to_string(values.size());
+                out += ';';
+                for (const auto & value : values) {
+                    _shape_text(out, value.dump());
+                }
+                break;
+            }
+            case common_chat_schema::KIND_NUMBER: {
+                const auto & numeric = as<common_chat_schema_number>(schema);
+                _shape_bound(out, numeric.minimum);
+                _shape_bound(out, numeric.maximum);
+                break;
+            }
+            case common_chat_schema::KIND_INTEGER: {
+                const auto & numeric = as<common_chat_schema_integer>(schema);
+                _shape_bound(out, numeric.minimum);
+                _shape_bound(out, numeric.maximum);
+                break;
+            }
+            case common_chat_schema::KIND_STRING: {
+                const auto & str = as<common_chat_schema_string>(schema);
+                _shape_text(out, str.pattern);
+                out += std::to_string(static_cast<int>(str.format));
+                out += ';';
+                out += std::to_string(str.min_length);
+                out += ':';
+                out += std::to_string(str.max_length);
+                out += ';';
+                break;
+            }
+            case common_chat_schema::KIND_ARRAY: {
+                const auto & arr = as<common_chat_schema_array>(schema);
+                out += std::to_string(arr.min_items);
+                out += ':';
+                out += std::to_string(arr.max_items);
+                out += ';';
+                _schema_shape(*arr.items, seen, next, out);
+                break;
+            }
+            case common_chat_schema::KIND_TUPLE: {
+                const auto & tuple = as<common_chat_schema_tuple>(schema);
+                out += std::to_string(tuple.items.size());
+                out += ';';
+                for (const auto & item : tuple.items) {
+                    _schema_shape(*item, seen, next, out);
+                }
+                break;
+            }
+            case common_chat_schema::KIND_OBJECT: {
+                const auto & obj = as<common_chat_schema_object>(schema);
+                out += std::to_string(obj.properties.size());
+                out += ';';
+                for (const auto & prop : obj.properties) {
+                    _shape_text(out, prop.name);
+                    out += prop.required ? 'r' : 'o';
+                    out += ';';
+                    _schema_shape(*prop.schema, seen, next, out);
+                }
+                out += std::to_string(static_cast<int>(obj.undeclared));
+                out += ';';
+                if (obj.undeclared == common_chat_schema_object::UNDECLARED_STATED) {
+                    const auto * additional = obj.additional();
+                    if (additional) {
+                        _schema_shape(*additional, seen, next, out);
+                    } else {
+                        out += '-';
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        out += ')';
+    }
+
+    std::string _schema_shape(const common_chat_schema & schema) const {
+        std::unordered_map<const common_chat_schema *, size_t> seen;
+        size_t next = 0;
+        std::string out;
+        _schema_shape(schema, seen, next, out);
+        return out;
+    }
+
     // A rule belongs to the definition a $ref names, not to the reference's text:
     // tools share the grammar, and each may define its own "#/$defs/Item".
     std::string _resolve_ref(const common_chat_schema_ref & schema) {
@@ -1206,6 +1358,24 @@ private:
         }
         auto it = schema.ref.find('#');
         const std::string base = "ref" + sanitize_rule_name(it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref);
+
+        auto known = _ref_rules.find(schema.target);
+        if (known != _ref_rules.end()) {
+            if (known->second.empty()) {
+                // The definition refers to itself: reserve a name for the rule it will have.
+                known->second = base;
+                for (int i = 0; !_rules.try_emplace(known->second).second; i++) {
+                    known->second = base + std::to_string(i);
+                }
+            }
+            return known->second;
+        }
+
+        const std::string shape = _schema_shape(*schema.target);
+        if (auto shared = _ref_shapes.find(shape); shared != _ref_shapes.end()) {
+            _ref_rules.emplace(schema.target, shared->second);
+            return shared->second;
+        }
 
         const auto [entry, first] = _ref_rules.try_emplace(schema.target);
         std::string & name = entry->second;
@@ -1217,6 +1387,7 @@ private:
             } else {
                 _rules[name] = rule;
             }
+            _ref_shapes[shape] = name;
         } else if (name.empty()) {
             // The definition refers to itself: reserve a name for the rule it will have.
             name = base;

@@ -341,7 +341,7 @@ by the reference's text and reused any rule of that name, but one converter serv
 request, and a `$defs` name is only unique in its own schema: of two tools that each define
 `#/$defs/Item`, one was held to the other's arguments. Within one schema, names that differ only in
 characters a rule name cannot hold (`天气` and `城市`, `A_B` and `A B`) collided the same way. Equal
-definitions still share their rules, unless they refer to themselves.
+definitions still share their rules, including recursive definitions with equivalent shapes.
 
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
